@@ -4,10 +4,23 @@ import fs from 'fs/promises';
 import path from 'path';
 import { UserFacingError } from '../apiErrors';
 import { logger } from '../logger';
-import { detectModRuntime, matches, Mod, readMods, Requirement, Runtime } from './modMetadata';
+import { applyFabricOverrides, detectModRuntime, hasLegacyForgeMetadata, isLegacyMinecraft, Loader, matches, Mod, readFabricOverrides, readMods, Requirement, Runtime } from './modMetadata';
 import { Artifact, DependencySources } from './modDependencySources';
 
 const BUILTINS = new Set(['minecraft', 'java', 'forge', 'neoforge', 'fabricloader', 'quilt_loader']);
+// The loaders' own VersionSupportMatrix: older versions whose constraints they
+// also accept. Mirror these exact entries, not arbitrary patch versions.
+// NeoForge: FancyModLoader 4.0.42 (e.g. Additional Lights in ATM10). Forge:
+// branches 1.16.x (Astral Sorcery in ATM6), 1.19.2 (Simply Swords) and 1.20.1.
+// Without this, packs pass before the installer creates unix_args.txt but fail
+// preflight on their next start.
+const VERSION_ALIASES: Record<string, Record<string, string[]>> = {
+  'neoforge 1.21.1': { minecraft: ['1.21'], neoforge: ['21.0.166'] },
+  'forge 1.16.4': { minecraft: ['1.16.3', '1.16.4'], forge: ['34.1.42', '35.1.37'] },
+  'forge 1.16.5': { minecraft: ['1.16.3', '1.16.4'], forge: ['34.1.42', '35.1.37'] },
+  'forge 1.19.2': { minecraft: ['1.19.1'], forge: ['42.0.9'] },
+  'forge 1.20.1': { forge: ['47.1.79'] },
+};
 type Addition = { artifact: Artifact; staged: string; mods: Mod[]; bytes: number };
 export type DependencyResult = { installed: string[] };
 
@@ -18,22 +31,85 @@ function problem(message: string): never {
   });
 }
 
+// Without a detectable runtime, the loader most mods are built for decides
+// which ones count. Cursed Walking has one Fabric-only jar among 207 Forge mods;
+// Forge ignores it, so its Fabric API requirement is irrelevant.
+function dominantLoader(mods: Mod[]): Loader | undefined {
+  const top = mods.filter(m => !m.embedded);
+  return (['forge', 'neoforge', 'fabric'] as const).find(loader => top.filter(m => m.loader === loader).length * 2 > top.length);
+}
+
+// Connector's default globalModAliases: Forge ports that satisfy a Fabric mod's
+// dependency under another ID. Their versions are not comparable, so Connector
+// drops the version constraints and any breaks on them.
+const CONNECTOR_ALIASES: Record<string, string> = { cloth_config: 'cloth-config2', playeranimator: 'player-animator' };
+function withConnectorAliases(mods: Mod[]): Mod[] {
+  const aliased = new Set(Object.entries(CONNECTOR_ALIASES).flat());
+  return mods.flatMap(m => {
+    if (m.loader === 'fabric') return [{ ...m, conflicts: m.conflicts.filter(c => !aliased.has(c.id)), requirements: m.requirements.map(r => aliased.has(r.id) ? { ...r, range: '*' } : r) }];
+    const id = CONNECTOR_ALIASES[m.id];
+    return id ? [m, { ...m, id, requirements: [], conflicts: [] }] : [m];
+  });
+}
+
 // Each downloaded JAR must satisfy *all* current requirements, not just the
 // first mod that requested it. Backtracking handles new transitive constraints.
 function nextMissing(mods: Mod[], runtime?: Runtime, strictFiles = new Set<string>()): Requirement[] | undefined {
   // Re-evaluate after each addition: installing Connector can enable Fabric
   // mods that were already present in the original Forge pack.
-  if (runtime) {
+  const loader = runtime?.loader ?? dominantLoader(mods);
+  if (loader) {
     const connector = mods.some(m => m.loader === 'forge' && m.id === 'connectormod');
-    mods = mods.filter(m => m.loader === runtime.loader || (connector && runtime.loader === 'forge' && m.loader === 'fabric'));
+    // Connector skips a Fabric mod whose ID a Forge mod already provides
+    // (DeceasedCraft's lazyyyyy bundles a Fabric build of itself).
+    const forgeIds = new Set(mods.filter(m => m.loader === 'forge' && !m.serverDisabled).map(m => m.id));
+    mods = mods.filter(m => m.loader === loader || (connector && loader === 'forge' && m.loader === 'fabric' && !forgeIds.has(m.id)));
+    if (connector && loader === 'forge') mods = withConnectorAliases(mods);
   }
   const disabled = mods.filter(m => m.serverDisabled);
   mods = mods.filter(m => !m.serverDisabled);
+  // Fabric Loader treats jar-in-jar mods as optional: one whose dependencies
+  // cannot be met is silently left out. Integration bundles rely on this
+  // (Better MC [FABRIC]'s megane ships an AE2 module without AE2; BounceSMP
+  // bundles a Minecraft 1.19 library in a 1.18.2 pack). Repeat, since dropping
+  // one module can strand another. Not applied to Fabric mods under Connector.
+  if (loader !== 'forge') {
+    const installed = (id: string) => id === 'minecraft' ? runtime?.minecraft : id === 'fabricloader' ? runtime?.loaderVersion : undefined;
+    const unmet = (mod: Mod, req: Requirement) => {
+      if (BUILTINS.has(req.id)) {
+        const version = installed(req.id);
+        return version !== undefined && matches(version, req.range, req.kind) === false;
+      }
+      if (mods.some(m => m.id === req.id && m.origin !== mod.origin && matches(m.version, req.range, req.kind) !== false)) return false;
+      // Same softening as below for client-only modules present but disabled.
+      return !((mod.schemaVersion ?? 0) < 2 && disabled.some(m => m.id === req.id && matches(m.version, req.range, req.kind) === true));
+    };
+    for (;;) {
+      const unloadable = new Set(mods.filter(m => m.loader === 'fabric' && m.embedded && m.requirements.some(r => unmet(m, r))).map(m => m.origin));
+      if (!unloadable.size) break;
+      mods = mods.filter(m => !unloadable.has(m.origin));
+    }
+  }
+  // Loaders run one copy per mod ID, normally the newest. Older bundled copies
+  // stay available to satisfy a requirement, but their own demands do not count
+  // (BigChadGuys Plus bundles a Minecraft 1.18 Forge Config API Port 3.2.3
+  // beside a top-level 8.0.3).
+  const newer = (a: Mod, b: Mod) => (a.loader === 'fabric'
+    ? matches(a.version, `>${b.version}`, 'fabric') : matches(a.version, `(${b.version},)`, 'maven')) === true;
+  mods = mods.map(m => m.embedded && mods.some(o => o.id === m.id && o.origin !== m.origin && newer(o, m))
+    ? { ...m, requirements: [], conflicts: [] } : m);
   const requirements = new Map<string, Requirement[]>();
   for (const mod of mods) {
     for (const conflict of mod.conflicts) {
-      if (mods.some(m => m.id === conflict.id && (matches(m.version, conflict.range, conflict.kind) === true ||
-          (matches(m.version, conflict.range, conflict.kind) === undefined && (strictFiles.has(m.file) || strictFiles.has(mod.file)))))) {
+      // Only one copy of each mod ID runs, so report a conflict only if every
+      // available copy is in the range. (Better MC [FABRIC]: an embedded Cloth
+      // Config 5.0.34 beside 6.2.62 must not trip REI's breaks "<6.2-".)
+      const copies = mods.filter(m => m.id === conflict.id);
+      const conflicting = (m: Mod) => {
+        const result = matches(m.version, conflict.range, conflict.kind);
+        return result === true || (result === undefined && (strictFiles.has(m.file) || strictFiles.has(mod.file)));
+      };
+      if (copies.length && copies.every(conflicting)) {
         throw new Error(`${mod.id} conflicts with ${conflict.id} ${JSON.stringify(conflict.range)}`);
       }
     }
@@ -47,15 +123,8 @@ function nextMissing(mods: Mod[], runtime?: Runtime, strictFiles = new Set<strin
       if (BUILTINS.has(req.id)) {
         const installed = req.id === 'minecraft' ? runtime?.minecraft : req.id === runtime?.loader || (req.id === 'fabricloader' && runtime?.loader === 'fabric') ? runtime?.loaderVersion : undefined;
         let match = installed ? matches(installed, req.range, req.kind) : undefined;
-        // FancyModLoader 4.0.42 VersionSupportMatrix: NeoForge on Minecraft
-        // 1.21.1 also accepts constraints matching Minecraft 1.21 / NeoForge
-        // 21.0.166. Mirror these exact aliases, not arbitrary patch versions.
-        // Without this, packs pass before the installer creates unix_args.txt
-        // but fail preflight on their next start (e.g. Additional Lights).
-        const alias = runtime?.loader === 'neoforge' && runtime.minecraft === '1.21.1' && req.kind === 'maven'
-          ? ({ minecraft: '1.21', neoforge: '21.0.166' } as Record<string, string>)[req.id]
-          : undefined;
-        if (alias && matches(alias, req.range, req.kind) === true) match = true;
+        const aliases = req.kind === 'maven' ? VERSION_ALIASES[`${runtime?.loader} ${runtime?.minecraft}`]?.[req.id] : undefined;
+        if (aliases?.some(alias => matches(alias, req.range, req.kind) === true)) match = true;
         if (installed && (match === false || (match === undefined && strictFiles.has(mod.file)))) throw new Error(`${req.owner} requires ${req.id} ${JSON.stringify(req.range)}; pack uses ${installed}`);
         continue;
       }
@@ -88,12 +157,33 @@ export async function ensureModDependencies(root: string, sources = new Dependen
   } catch (err: any) { if (err.code === 'ENOENT') return { installed: [] }; throw err; }
   const runtime = await detectModRuntime(root);
   let inventory: Mod[] = [];
+  let jars = 0, legacyJars = 0;
   for (const entry of entries.sort((a, b) => a.name.localeCompare(b.name))) {
     if (!entry.isFile() || !entry.name.toLowerCase().endsWith('.jar')) continue;
     const file = path.join(modsDir, entry.name);
-    try { inventory.push(...readMods(await fs.readFile(file), file, runtime?.loader, true)); }
-    catch (err: any) { problem(`Cannot inspect ${entry.name}: ${err.message}`); }
+    try {
+      const buffer = await fs.readFile(file);
+      jars++;
+      if (hasLegacyForgeMetadata(buffer)) legacyJars++;
+      inventory.push(...readMods(buffer, file, runtime?.loader, true));
+    } catch (err: any) { problem(`Cannot inspect ${entry.name}: ${err.message}`); }
   }
+  // Legacy Forge (Minecraft 1.12.2 and older) metadata is not understood here,
+  // and stray mods.toml files in those jars report false missing dependencies.
+  // Leave such packs to the loader. Without a detectable runtime, a pack whose
+  // jars mostly carry mcmod.info is treated as legacy.
+  if (runtime ? isLegacyMinecraft(runtime.minecraft) : legacyJars * 2 > jars) {
+    logger.info({ root, runtime, jars, legacyJars }, 'Skipping mod dependency check for a legacy Forge pack');
+    return { installed: [] };
+  }
+  // Universal JARs were read without knowing the loader; read them again for the
+  // one this pack uses, so they count as installed.
+  const loader = runtime ? undefined : dominantLoader(inventory);
+  for (const file of new Set(loader && inventory.filter(m => !m.embedded && m.loader !== loader).map(m => m.file))) {
+    inventory = [...inventory.filter(m => m.file !== file), ...readMods(await fs.readFile(file), file, loader, true)];
+  }
+  const overrides = await readFabricOverrides(root);
+  inventory = applyFabricOverrides(inventory, overrides);
   let missing: Requirement[] | undefined;
   try { missing = nextMissing(inventory, runtime); } catch (err: any) { problem(err.message); }
   if (!missing) return { installed: [] }; // Complete packs work offline.
@@ -125,7 +215,7 @@ export async function ensureModDependencies(root: string, sources = new Dependen
             stagedBytes += buffer.length;
             if (stagedBytes > 512 * 1024 * 1024) throw new Error('Total dependency download size limit exceeded');
             const staged = path.join(stage, String(downloads.size));
-            const found = readMods(buffer, staged, target.loader, true);
+            const found = applyFabricOverrides(readMods(buffer, staged, target.loader, true), overrides);
             await fs.writeFile(staged, buffer, { flag: 'wx' });
             return { artifact, staged, mods: found, bytes: buffer.length };
           })();
