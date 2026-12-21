@@ -11,6 +11,8 @@ export type Requirement = { id: string; range: string | string[]; kind: 'maven' 
 export type Mod = {
   id: string; version: string; requirements: Requirement[]; conflicts: Requirement[];
   file: string; loader: Loader; embedded: boolean;
+  // The jar the declaration came from: file, or file!/nested.jar for jar-in-jar.
+  origin?: string;
   serverDisabled?: boolean; schemaVersion?: number;
 };
 const MAX_METADATA = 2 * 1024 * 1024;
@@ -34,6 +36,32 @@ function parseFabricMetadata(source: string) {
     else if (char === '"') quoted = !quoted;
   }
   return JSON.parse(normalized);
+}
+
+// Forge reads mods.toml with NightConfig. Version 3.6.3, used by Forge 1.16.5,
+// accepts line breaks inside "basic strings" that strict TOML forbids (ATM6's
+// Immersive Posts has a multi-line credits="..."). Retry with those breaks
+// escaped; other syntax stays strict. Where a newer NightConfig rejects such a
+// file, the loader itself reports it.
+function parseModsToml(source: string) {
+  try { return parse(source); } catch (err) {
+    let out = '', i = 0, state: 'none' | 'basic' | 'literal' | 'comment' = 'none';
+    while (i < source.length) {
+      const triple = source.slice(i, i + 3);
+      if (state === 'none' && (triple === '"""' || triple === "'''")) {
+        const end = source.indexOf(triple, i + 3);
+        if (end === -1) throw err;
+        out += source.slice(i, end + 3); i = end + 3; continue;
+      }
+      const c = source[i];
+      if (state === 'none') state = c === '"' ? 'basic' : c === "'" ? 'literal' : c === '#' ? 'comment' : 'none';
+      else if (state === 'basic' && c === '\\') { out += source.slice(i, i + 2); i += 2; continue; }
+      else if (state === 'basic' && (c === '\n' || c === '\r')) { out += c === '\n' ? '\\n' : '\\r'; i++; continue; }
+      else if ((state === 'basic' && c === '"') || (state === 'literal' && c === "'") || (state === 'comment' && c === '\n')) state = 'none';
+      out += c; i++;
+    }
+    try { return parse(out); } catch { throw err; }
+  }
 }
 
 // Fabric uses a semver *superset*, not npm ranges: arbitrary numeric component
@@ -146,6 +174,8 @@ export function matches(version: string, range: string | string[], kind: Require
       const result = compareMaven(version, parts[0]);
       return interval.startsWith('[') && interval.endsWith(']') && result !== undefined ? result === 0 : undefined;
     }
+    // Malformed, e.g. Distant Horizons' "[1.20, 1.20.1,)": leave it to the loader.
+    if (parts.length > 2) return undefined;
     const low = parts[0] ? compareMaven(version, parts[0]) : 1;
     const high = parts[1] ? compareMaven(version, parts[1]) : -1;
     if (low === undefined || high === undefined) return undefined;
@@ -154,32 +184,52 @@ export function matches(version: string, range: string | string[], kind: Require
   return results.includes(true) ? true : results.includes(undefined) ? undefined : false;
 }
 
+// Forge up to Minecraft 1.12.2 describes mods in mcmod.info and never reads
+// META-INF/mods.toml. Many 1.12.2 jars still ship a mods.toml left over from a
+// newer port (RLCraft has several, one declaring Minecraft [1.13.2]), so their
+// requirements are meaningless on the pack they are actually installed in.
+export function hasLegacyForgeMetadata(buffer: Buffer): boolean {
+  let found = false;
+  unzipSync(buffer, { filter(entry) { if (entry.name === 'mcmod.info') found = true; return false; } });
+  return found;
+}
+export function isLegacyMinecraft(version: string): boolean {
+  const minor = version.match(/^1\.(\d+)(?:\D|$)/)?.[1];
+  return minor !== undefined && Number(minor) < 13;
+}
+
 export function readMods(buffer: Buffer, file: string, preferred?: Loader, includeDisabled = false): Mod[] {
   let nestedCount = 0;
   function read(data: Buffer, label: string, embedded: boolean, depth: number): Mod[] {
     if (depth > 8 || ++nestedCount > MAX_NESTED) throw new Error(`Too many embedded JARs in ${file}`);
     // Inspect only the requested entry in memory. Shaded mod JARs can contain
     // duplicate licenses/resources; these must not prevent metadata inspection.
-    // Duplicates of entries we actually consume remain ambiguous and are rejected.
+    // Duplicates of entries we actually consume are ambiguous and rejected,
+    // unless they are byte-identical (Terraform 1.0.2 in Better MC [FORGE]).
     // Pack extraction continues to use adm-zip's stricter archive-wide checks.
     function entryData(name: string, limit: number): Buffer | undefined {
-      let found = false;
-      const entries = unzipSync(data, { filter(entry) {
-        if (entry.name !== name) return false;
-        if (found) throw new Error(`Duplicate entry ${name} in ${label}`);
-        found = true;
-        if (entry.originalSize > limit || (entry.compression === 0 && entry.size > limit)) throw new Error(`Oversized ${name} in ${label}`);
-        return true;
-      } });
-      if (!found) return undefined;
-      if (entries[name].length > limit) throw new Error(`Oversized ${name} in ${label}`);
-      return Buffer.from(entries[name]);
+      const nth = (wanted: number) => {
+        let count = 0;
+        const entries = unzipSync(data, { filter(entry) {
+          if (entry.name !== name || count++ !== wanted) return false;
+          if (entry.originalSize > limit || (entry.compression === 0 && entry.size > limit)) throw new Error(`Oversized ${name} in ${label}`);
+          return true;
+        } });
+        return { count, content: entries[name] };
+      };
+      const { count, content } = nth(0);
+      if (!count) return undefined;
+      if (content.length > limit) throw new Error(`Oversized ${name} in ${label}`);
+      const found = Buffer.from(content);
+      if (count > 2 || (count === 2 && !found.equals(nth(1).content))) throw new Error(`Duplicate entry ${name} in ${label}`);
+      return found;
     }
     function text(name: string): string | undefined {
       return entryData(name, MAX_METADATA)?.toString('utf8');
     }
     const mods: Mod[] = [];
     const nested = new Map<string, boolean>();
+    const required = new Set<string>();
     // Manifest attributes may wrap onto continuation lines. Only the main
     // section describes this JAR; named entry sections must not override it.
     const manifest = (text('META-INF/MANIFEST.MF') ?? '').replace(/\r?\n /g, '').split(/\r?\n\r?\n/)[0];
@@ -191,7 +241,7 @@ export function readMods(buffer: Buffer, file: string, preferred?: Loader, inclu
     // descriptor inactive (e.g. Necronomicon 1.6.0).
     const useNeo = !!neo && !(preferred === 'forge' && forge);
     if ((neo || forge) && !(preferred === 'fabric' && fabric)) {
-      const meta = parse(useNeo ? neo! : forge!) as any;
+      const meta = parseModsToml(useNeo ? neo! : forge!) as any;
       if (meta.clientSideOnly === true) return [];
       const loader: Loader = useNeo ? 'neoforge' : 'forge';
       const implementation = manifest.match(/^Implementation-Version:\s*(.+)$/m)?.[1]?.trim();
@@ -204,7 +254,12 @@ export function readMods(buffer: Buffer, file: string, preferred?: Loader, inclu
           if (dep.mandatory === true || dep.type === 'required') reqs.push(req);
           if (dep.type === 'incompatible') conflicts.push(req);
         }
-        mods.push({ id: mod.modId, version: String(mod.version ?? '').replace('${file.jarVersion}', implementation ?? '${file.jarVersion}'), requirements: reqs, conflicts, file, loader, embedded });
+        mods.push({ id: mod.modId, version: String(mod.version ?? '').replace('${file.jarVersion}', implementation ?? '${file.jarVersion}'), requirements: reqs, conflicts, file, origin: label, loader, embedded });
+        // Forgified Fabric API provides "fabric" and "fabric-api" this way.
+        const { version } = mods[mods.length - 1];
+        for (const id of Array.isArray(mod.provides) ? mod.provides : []) {
+          if (typeof id === 'string') mods.push({ id, version, requirements: [], conflicts: [], file, origin: label, loader, embedded });
+        }
       }
     } else if (fabric) {
       const meta = parseFabricMetadata(fabric);
@@ -212,8 +267,8 @@ export function readMods(buffer: Buffer, file: string, preferred?: Loader, inclu
       if (serverDisabled && !includeDisabled) return [];
       const requirements = (deps: Record<string, string | string[]> = {}) => Object.entries(deps).map(([id, range]) => ({ id, range, kind: 'fabric' as const, owner: meta.id }));
       if (typeof meta.id === 'string') {
-        mods.push({ id: meta.id, version: String(meta.version), requirements: serverDisabled ? [] : requirements(meta.depends), conflicts: serverDisabled ? [] : requirements(meta.breaks), file, loader: 'fabric', embedded, serverDisabled, schemaVersion: meta.schemaVersion ?? 0 });
-        for (const id of meta.provides ?? []) mods.push({ id, version: String(meta.version), requirements: [], conflicts: [], file, loader: 'fabric', embedded, serverDisabled, schemaVersion: meta.schemaVersion ?? 0 });
+        mods.push({ id: meta.id, version: String(meta.version), requirements: serverDisabled ? [] : requirements(meta.depends), conflicts: serverDisabled ? [] : requirements(meta.breaks), file, origin: label, loader: 'fabric', embedded, serverDisabled, schemaVersion: meta.schemaVersion ?? 0 });
+        for (const id of meta.provides ?? []) mods.push({ id, version: String(meta.version), requirements: [], conflicts: [], file, origin: label, loader: 'fabric', embedded, serverDisabled, schemaVersion: meta.schemaVersion ?? 0 });
       }
       if (serverDisabled) return mods;
       for (const jar of meta.jars ?? []) nested.set(jar.file, true);
@@ -224,11 +279,17 @@ export function readMods(buffer: Buffer, file: string, preferred?: Loader, inclu
       // Connector is a service wrapper: its primary mod is declared here,
       // outside standard jarjar metadata, and can itself bundle libraries.
       const payload = manifest.match(/^Embedded-Dependencies-Mod:\s*(.+)$/mi)?.[1]?.trim();
-      if (payload) nested.set(payload, embedded);
+      if (payload) { nested.set(payload, embedded); required.add(payload); }
     }
     for (const [name, nestedEmbedded] of nested) {
       const entry = entryData(name, 128 * 1024 * 1024);
-      if (!entry) throw new Error(`Missing or oversized embedded JAR ${name} in ${label}`);
+      // Loaders skip a declared nested jar that is not in the file (Fantasy MC
+      // Fabric's Unstructured names one that was renamed). A Connector wrapper
+      // without its mod payload is broken. Oversized entries always throw.
+      if (!entry) {
+        if (required.has(name)) throw new Error(`Missing or oversized embedded JAR ${name} in ${label}`);
+        continue;
+      }
       mods.push(...read(entry, `${label}!/${name}`, nestedEmbedded, depth + 1));
     }
     return mods;
@@ -279,5 +340,57 @@ export async function detectModRuntime(root: string): Promise<Runtime | undefine
   const launcher = await optionalText(path.join(root, 'fabric-server-launcher.properties'));
   const fabric = launcher?.match(/fabric-server-mc\.([\w.+-]+)-loader\.([\w.+-]+)-launcher\./);
   if (fabric) return { minecraft: fabric[1], loader: 'fabric', loaderVersion: fabric[2] };
+  // Before the first start, many packs only carry the loader installer or a
+  // start script that downloads it (DeceasedCraft ships
+  // forge-1.20.1-47.4.0-installer.jar; ATM9's startserver.sh sets
+  // FORGE_VERSION=47.4.0 and fetches forge-1.20.1-$FORGE_VERSION-installer.jar).
+  for (const dir of [root, path.dirname(root)]) {
+    let names: string[] = [];
+    try { names = (await fs.readdir(dir, { withFileTypes: true })).filter(e => e.isFile()).map(e => e.name); }
+    catch (err: any) { if (err.code !== 'ENOENT' && err.code !== 'ENOTDIR') throw err; }
+    for (const name of names) {
+      const forge = name.match(/^forge-(1\.\d+(?:\.\d+)?)-(\d+\.\d+\.\d+)-installer\.jar$/);
+      if (forge) return { minecraft: forge[1], loader: 'forge', loaderVersion: forge[2] };
+      const neo = name.match(/^neoforge-((20|21)\.(\d+)\.\d+(?:-beta)?)-installer\.jar$/);
+      if (neo) return { minecraft: `1.${neo[2]}${neo[3] === '0' ? '' : `.${neo[3]}`}`, loader: 'neoforge', loaderVersion: neo[1] };
+    }
+    for (const name of names.filter(n => n.toLowerCase().endsWith('.sh')).sort()) {
+      const script = await optionalText(path.join(dir, name));
+      const forgeVersion = script?.match(/^\s*(?:export\s+)?FORGE_VERSION=["']?(\d+\.\d+\.\d+)["']?\s*$/m)?.[1];
+      const minecraft = script?.match(/forge-(1\.\d+(?:\.\d+)?)-(?:\$\{?FORGE_VERSION\}?|\d+\.\d+\.\d+)/)?.[1];
+      if (forgeVersion && minecraft) return { minecraft, loader: 'forge', loaderVersion: forgeVersion };
+      const neoVersion = script?.match(/^\s*(?:export\s+)?NEOFORGE_VERSION=["']?((20|21)\.(\d+)\.\d+(?:-beta)?)["']?\s*$/m);
+      if (neoVersion) return { minecraft: `1.${neoVersion[2]}${neoVersion[3] === '0' ? '' : `.${neoVersion[3]}`}`, loader: 'neoforge', loaderVersion: neoVersion[1] };
+    }
+  }
   return undefined;
+}
+
+const hasOwn = (object: object, key: string) => Object.prototype.hasOwnProperty.call(object, key);
+type FabricDependencies = Record<string, string | string[]>;
+export type FabricOverrides = Record<string, Record<string, FabricDependencies>>;
+
+// Packs can correct a mod's declared dependencies for Fabric Loader (Medieval MC
+// [FABRIC] MMC3 lifts several Minecraft 1.21 pins on 1.21.1). A malformed file is
+// ignored here; Fabric Loader itself refuses to start with it.
+// https://wiki.fabricmc.net/tutorial:dependency_overrides
+export async function readFabricOverrides(root: string): Promise<FabricOverrides> {
+  const source = await optionalText(path.join(root, 'config', 'fabric_loader_dependencies.json'));
+  if (!source) return {};
+  try {
+    const data = parseFabricMetadata(source);
+    return data?.version === 1 && data.overrides && typeof data.overrides === 'object' ? data.overrides : {};
+  } catch { return {}; }
+}
+
+export function applyFabricOverrides(mods: Mod[], overrides: FabricOverrides): Mod[] {
+  return mods.map(mod => {
+    const entry = mod.loader === 'fabric' && !mod.serverDisabled && hasOwn(overrides, mod.id) ? overrides[mod.id] : undefined;
+    if (!entry) return mod;
+    const list = (deps: FabricDependencies = {}) => Object.entries(deps).map(([id, range]) => ({ id, range, kind: 'fabric' as const, owner: mod.id }));
+    // A plain key replaces the declarations and suppresses "-" and "+".
+    const apply = (declared: Requirement[], key: string) => entry[key] ? list(entry[key])
+      : [...declared.filter(r => !hasOwn(entry[`-${key}`] ?? {}, r.id)), ...list(entry[`+${key}`])];
+    return { ...mod, requirements: apply(mod.requirements, 'depends'), conflicts: apply(mod.conflicts, 'breaks') };
+  });
 }

@@ -16,6 +16,7 @@ type Version = {
 const MAX_DOWNLOAD = 128 * 1024 * 1024;
 const API = 'https://api.modrinth.com/v2';
 const CURSE = 'https://api.curseforge.com/v1';
+const CURSE_CDN = 'https://edge.forgecdn.net';
 const HOSTS = new Set(['api.modrinth.com', 'cdn.modrinth.com', 'api.curseforge.com', 'edge.forgecdn.net', 'mediafilez.forgecdn.net', 'media.forgecdn.net']);
 // Project IDs need not match the IDs declared inside the mod's metadata.
 const MODRINTH_PROJECTS: Record<string, string> = { connectormod: 'u58R1TMW' };
@@ -89,10 +90,17 @@ export class DependencySources {
     throw new Error('Dependency request failed');
   }
 
+  // CurseForge announced that direct CDN downloads need the key as well (401
+  // without one). Send it only to the documented host, never to other origins.
+  // https://blog.curseforge.com/introducing-api-key-authentication-for-curseforge-file-downloads/
+  private curseHeaders(url: string): Record<string, string> {
+    return this.curseKey && (url.startsWith(`${CURSE}/`) || url.startsWith(`${CURSE_CDN}/`)) ? { 'x-api-key': this.curseKey } : {};
+  }
+
   private json(url: string): Promise<any> {
     let pending = this.cache.get(url);
     if (!pending) {
-      pending = this.bytes(url, 16 * 1024 * 1024, url.startsWith(CURSE) && this.curseKey ? { 'x-api-key': this.curseKey } : {})
+      pending = this.bytes(url, 16 * 1024 * 1024, this.curseHeaders(url))
         .then(data => data ? JSON.parse(data.toString('utf8')) : undefined)
         .catch(err => { this.errors.push(err.message); return undefined; });
       this.cache.set(url, pending);
@@ -105,7 +113,7 @@ export class DependencySources {
     const algorithm = artifact.hashes.sha512 ? 'sha512' : 'sha1';
     const expected = artifact.hashes[algorithm];
     if (!expected || !new RegExp(`^[a-f0-9]{${algorithm === 'sha512' ? 128 : 40}}$`, 'i').test(expected)) throw new Error('Dependency has no verifiable checksum');
-    const data = await this.bytes(artifact.url, MAX_DOWNLOAD);
+    const data = await this.bytes(artifact.url, MAX_DOWNLOAD, this.curseHeaders(artifact.url));
     if (!data) throw new Error(`Download unavailable: ${artifact.filename}`);
     if (artifact.size !== undefined && artifact.size !== data.length) throw new Error(`Size mismatch: ${artifact.filename}`);
     if (crypto.createHash(algorithm).update(data).digest('hex') !== expected.toLowerCase()) throw new Error(`Checksum mismatch: ${artifact.filename}`);

@@ -593,3 +593,222 @@ for (const { name, minecraft, loader, dependency, range } of [
     assert.deepEqual(await fs.readFile(path.join(root, 'mods/root.jar')), jar);
   });
 }
+
+// The cases below reproduce false positives found in published server packs.
+test('legacy 1.12.2 Forge packs with stale mods.toml files are left to the loader', async t => {
+  // RLCraft: EnhancedVisuals ships mcmod.info plus a leftover mods.toml that
+  // requires CreativeCore 2.x, while the installed CreativeCore is mcmod.info-only.
+  const legacy = (id: string, deps: Record<string, string> = {}) => new AdmZip(forge(id, '1', deps, { 'mcmod.info': '[]' })).toBuffer();
+  const jars = {
+    'EnhancedVisuals.jar': legacy('enhancedvisuals', { creativecore: '[2.0.0,)' }),
+    'CreativeCore.jar': (() => { const z = new AdmZip(); z.addFile('mcmod.info', Buffer.from('[]')); return z.toBuffer(); })(),
+    'Other.jar': legacy('other'),
+  };
+  for (const vars of ['', 'MINECRAFT_VERSION=1.12.2\nMODLOADER=Forge\nMODLOADER_VERSION=14.23.5.2860\n']) {
+    const sources = new Fixtures({});
+    assert.deepEqual(await ensureModDependencies(await pack(t, jars, vars), sources), { installed: [] });
+    assert.deepEqual(sources.requested, []);
+  }
+  // A modern pack with one dual-format jar is still checked.
+  const modern = await pack(t, { 'dual.jar': legacy('dual', { lib: '[1,)' }), 'a.jar': forge('a', '1'), 'b.jar': forge('b', '1') });
+  const sources = new Fixtures({ lib: [forge('lib', '1')] });
+  assert.deepEqual((await ensureModDependencies(modern, sources)).installed, ['lib-0.jar']);
+});
+
+test('an old embedded copy does not trigger a conflict when a newer copy is installed', async t => {
+  // Better MC [FABRIC] BMC1: Villager Names bundles Cloth Config 5.0.34 while
+  // the pack installs 6.2.62; REI declares breaks cloth-config2 "<6.2-".
+  const vars = 'MINECRAFT_VERSION=1.18.2\nMODLOADER=Fabric\nMODLOADER_VERSION=0.14.9\n';
+  const rei = fabric('roughlyenoughitems', '8.2.470', {}, { breaks: { 'cloth-config2': '<6.2-' } });
+  const bundler = fabric('villagernames', '4.0.4', {}, { jars: [{ file: 'META-INF/jars/cloth.jar' }] }, { 'META-INF/jars/cloth.jar': fabric('cloth-config2', '5.0.34') });
+  const root = await pack(t, { 'rei.jar': rei, 'villagernames.jar': bundler, 'cloth.jar': fabric('cloth-config2', '6.2.62') }, vars);
+  assert.deepEqual(await ensureModDependencies(root, new Fixtures({})), { installed: [] });
+  // Only the old copy present: still a real conflict.
+  const broken = await pack(t, { 'rei.jar': rei, 'villagernames.jar': bundler }, vars);
+  await assert.rejects(ensureModDependencies(broken, new Fixtures({})), (err: any) => /roughlyenoughitems conflicts with cloth-config2/.test(err.reason));
+});
+
+test('Fabric jar-in-jar modules with unmet dependencies are dropped like Fabric Loader does', async t => {
+  // Better MC [FABRIC] BMC1: megane bundles megane-applied-energistics-2,
+  // which requires ae2; the pack has no AE2, so Fabric skips that module.
+  const vars = 'MINECRAFT_VERSION=1.18.2\nMODLOADER=Fabric\nMODLOADER_VERSION=0.14.9\n';
+  const module = fabric('megane-applied-energistics-2', '7.1.0', { 'megane-api': '*', ae2: '*' });
+  const megane = fabric('megane', '7.5.1', {}, { jars: [{ file: 'META-INF/jars/api.jar' }, { file: 'META-INF/jars/ae2.jar' }] },
+    { 'META-INF/jars/api.jar': fabric('megane-api', '7.5.1'), 'META-INF/jars/ae2.jar': module });
+  const sources = new Fixtures({});
+  assert.deepEqual(await ensureModDependencies(await pack(t, { 'megane.jar': megane }, vars), sources), { installed: [] });
+  assert.deepEqual(sources.requested, []);
+  // A module something else needs is not optional, and top-level mods never are.
+  const needed = await pack(t, { 'megane.jar': megane, 'user.jar': fabric('user', '1', { 'megane-applied-energistics-2': '*' }) }, vars);
+  await assert.rejects(ensureModDependencies(needed, new Fixtures({})), /Mod dependency check failed/);
+  await assert.rejects(ensureModDependencies(await pack(t, { 'module.jar': module, 'megane.jar': megane }, vars), new Fixtures({})), /Mod dependency check failed/);
+  // Blockus: its bundled Terraform Wood API needs a client-only Fabric API
+  // module that is present but disabled on servers; it must stay loaded.
+  const api = fabric('fabric-api', '0.54.0', {}, { jars: [{ file: 'META-INF/jars/r.jar' }] }, { 'META-INF/jars/r.jar': fabric('fabric-renderer-registries-v1', '3.2.11', {}, { environment: 'client' }) });
+  const blockus = fabric('blockus', '2.4.7', { 'terraform-wood-api-v1': '>=3.0.0' }, { jars: [{ file: 'META-INF/jars/t.jar' }] }, { 'META-INF/jars/t.jar': fabric('terraform-wood-api-v1', '3.0.0', { 'fabric-renderer-registries-v1': '*' }) });
+  assert.deepEqual(await ensureModDependencies(await pack(t, { 'api.jar': api, 'blockus.jar': blockus }, vars), new Fixtures({})), { installed: [] });
+});
+
+test('mods.toml line breaks inside basic strings are accepted like NightConfig does', () => {
+  // ATM6: Immersive Posts declares credits="<newline>..." across several lines.
+  const toml = 'modLoader="javafml"\nloaderVersion="[36,)"\nlicense="x"\n[[mods]]\nmodId="immersiveposts"\nversion="4.3.0-1"\n\tcredits="\nInspired by \\"others\\" # not a comment\n\n"\ndescription=\'\'\'\nmulti\n\'\'\'\n[[dependencies.immersiveposts]]\nmodId="immersiveengineering"\nmandatory=true\nversionRange="[1,)"\nside="BOTH"\n';
+  const zip = new AdmZip();
+  zip.addFile('META-INF/mods.toml', Buffer.from(toml));
+  assert.deepEqual(readMods(zip.toBuffer(), 'posts.jar').map(m => [m.id, m.requirements.map(r => r.id)]), [['immersiveposts', ['immersiveengineering']]]);
+  const broken = new AdmZip();
+  broken.addFile('META-INF/mods.toml', Buffer.from('[[mods]]\nmodId="x\nversion=1 = 2\n'));
+  assert.throws(() => readMods(broken.toBuffer(), 'broken.jar'));
+});
+
+test('a declared nested jar missing from the file is skipped like the loader does', () => {
+  // Fantasy MC Fabric: Unstructured declares IKWID_fabric-1.1+1.18.2.jar but ships IKWIDFa-1.1+1.18.2.jar.
+  const outer = fabric('unstructured', '0.5.3', {}, { jars: [{ file: 'META-INF/jars/renamed.jar' }] });
+  assert.deepEqual(readMods(outer, 'unstructured.jar').map(m => m.id), ['unstructured']);
+});
+
+test('only the jar-in-jar copy the loader would pick is judged', async t => {
+  const vars = 'MINECRAFT_VERSION=1.20.1\nMODLOADER=Fabric\nMODLOADER_VERSION=0.16.0\n';
+  const port = (version: string, mc: string) => fabric('forgeconfigapiport', version, { minecraft: mc });
+  const bundle = (id: string, inner: Buffer) => fabric(id, '1', {}, { jars: [{ file: 'META-INF/jars/p.jar' }] }, { 'META-INF/jars/p.jar': inner });
+  const user = fabric('user', '1', { forgeconfigapiport: '>=8.0.0' });
+  // BigChadGuys Plus: an old bundled 3.2.3 (Minecraft 1.18 only) beside a top-level 8.0.3.
+  const root = await pack(t, { 'old.jar': bundle('mobtimizations', port('3.2.3', '>=1.18 <1.19')), 'port.jar': port('8.0.3', '1.20.1'), 'user.jar': user }, vars);
+  assert.deepEqual(await ensureModDependencies(root, new Fixtures({})), { installed: [] });
+  // BounceSMP: a bundled library for another Minecraft version that nothing needs.
+  const unused = await pack(t, { 'reaping.jar': bundle('reaping', fabric('sjvt', '1.2.0', { minecraft: '1.19.x' })) }, 'MINECRAFT_VERSION=1.18.2\nMODLOADER=Fabric\n');
+  assert.deepEqual(await ensureModDependencies(unused, new Fixtures({})), { installed: [] });
+  // But if the only copy cannot load and something needs it, that is reported.
+  const only = await pack(t, { 'old.jar': bundle('mobtimizations', port('3.2.3', '>=1.18 <1.19')), 'user.jar': user }, vars);
+  await assert.rejects(ensureModDependencies(only, new Fixtures({})), /Mod dependency check failed/);
+  // Top-level mods are always judged.
+  const top = await pack(t, { 'sjvt.jar': fabric('sjvt', '1.2.0', { minecraft: '1.19.x' }) }, 'MINECRAFT_VERSION=1.18.2\nMODLOADER=Fabric\n');
+  await assert.rejects(ensureModDependencies(top, new Fixtures({})), (err: any) => /sjvt requires minecraft/.test(err.reason));
+});
+
+test('the runtime is read from a bundled loader installer or a start script before the first start', async t => {
+  const cases: Array<[Record<string, string>, Runtime]> = [
+    [{ 'forge-1.20.1-47.4.0-installer.jar': '' }, { minecraft: '1.20.1', loader: 'forge', loaderVersion: '47.4.0' }],
+    [{ 'neoforge-21.1.172-installer.jar': '' }, { minecraft: '1.21.1', loader: 'neoforge', loaderVersion: '21.1.172' }],
+    [{ 'neoforge-21.0.167-installer.jar': '' }, { minecraft: '1.21', loader: 'neoforge', loaderVersion: '21.0.167' }],
+    [{ 'startserver.sh': '#!/bin/bash\nFORGE_VERSION=47.4.0\nINSTALLER="forge-1.20.1-$FORGE_VERSION-installer.jar"\n' }, { minecraft: '1.20.1', loader: 'forge', loaderVersion: '47.4.0' }],
+    [{ 'startserver.sh': 'NEOFORGE_VERSION=20.4.237\n' }, { minecraft: '1.20.4', loader: 'neoforge', loaderVersion: '20.4.237' }],
+  ];
+  for (const [files, expected] of cases) {
+    const root = await pack(t, {}, '');
+    for (const [name, content] of Object.entries(files)) await fs.writeFile(path.join(root, name), content);
+    assert.deepEqual(await detectModRuntime(root), expected);
+  }
+  // ATM9: with the runtime known, a NeoForge-only descriptor in a Forge pack is ignored.
+  const root = await pack(t, { 'sodiumoptionsapi.jar': neoforge('sodiumoptionsapi', { reeses_sodium_options: '*' }), 'a.jar': forge('a', '1') }, '');
+  await fs.writeFile(path.join(root, 'startserver.sh'), 'FORGE_VERSION=47.4.0\nwget forge-1.20.1-${FORGE_VERSION}-installer.jar\n');
+  assert.deepEqual(await ensureModDependencies(root, new Fixtures({})), { installed: [] });
+});
+
+test('an older bundled copy still satisfies a mod that needs it', async t => {
+  // Fabric's solver may choose any available copy, so a newer one must not
+  // hide the only version that fits, nor one that cannot load itself.
+  const vars = 'MINECRAFT_VERSION=1.20.1\nMODLOADER=Fabric\nMODLOADER_VERSION=0.16.0\n';
+  const bundle = (id: string, inner: Buffer) => fabric(id, '1', {}, { jars: [{ file: 'META-INF/jars/lib.jar' }] }, { 'META-INF/jars/lib.jar': inner });
+  const pinned = await pack(t, { 'a.jar': bundle('a', fabric('lib', '1.0.0')), 'b.jar': bundle('b', fabric('lib', '2.0.0')), 'user.jar': fabric('user', '1', { lib: '<2.0.0' }) }, vars);
+  assert.deepEqual(await ensureModDependencies(pinned, new Fixtures({})), { installed: [] });
+  const unusable = await pack(t, { 'a.jar': bundle('a', fabric('lib', '1.0.0')), 'b.jar': bundle('b', fabric('lib', '2.0.0', { minecraft: '1.21.x' })), 'user.jar': fabric('user', '1', { lib: '*' }) }, vars);
+  assert.deepEqual(await ensureModDependencies(unusable, new Fixtures({})), { installed: [] });
+});
+
+test('Forge version support aliases are honoured for the exact versions Forge lists', async t => {
+  const run = async (minecraft: string, forgeVersion: string, deps: Record<string, string>) =>
+    ensureModDependencies(await pack(t, { 'root.jar': forge('root', '1', deps) }, `MINECRAFT_VERSION=${minecraft}\nMODLOADER=Forge\nMODLOADER_VERSION=${forgeVersion}\n`), new Fixtures({}));
+  // ATM6's Astral Sorcery and Cisco's Fantasy Medieval RPG's Simply Swords.
+  assert.deepEqual(await run('1.16.5', '36.2.42', { minecraft: '[1.16.4]' }), { installed: [] });
+  assert.deepEqual(await run('1.19.2', '43.5.1', { minecraft: '[1.19, 1.19.2)', forge: '[41,)' }), { installed: [] });
+  await assert.rejects(run('1.16.5', '36.2.42', { minecraft: '[1.15.2]' }), /Mod dependency check failed/);
+  await assert.rejects(run('1.18.2', '40.2.0', { minecraft: '[1.18.1]' }), /Mod dependency check failed/);
+});
+
+test('CurseForge CDN downloads carry the key, which is not forwarded to redirects or other hosts', async () => {
+  const jar = forge('lib', '1');
+  const seen: Array<[string, string | undefined]> = [];
+  const fetcher = (async (url: string, opts: any) => {
+    seen.push([new URL(url).hostname, opts.headers['x-api-key']]);
+    return url.startsWith('https://edge.') ? new Response(null, { status: 302, headers: { location: 'https://mediafilez.forgecdn.net/lib.jar' } }) : new Response(jar);
+  }) as typeof fetch;
+  const artifact = (host: string) => ({ filename: 'lib.jar', url: `https://${host}/lib.jar`, hashes: { sha1: crypto.createHash('sha1').update(jar).digest('hex') }, source: 'test' });
+  await new DependencySources(fetcher, 'test-key').download(artifact('edge.forgecdn.net'));
+  await new DependencySources(fetcher, 'test-key').download(artifact('cdn.modrinth.com'));
+  await new DependencySources(fetcher, '').download(artifact('edge.forgecdn.net'));
+  assert.deepEqual(seen, [['edge.forgecdn.net', 'test-key'], ['mediafilez.forgecdn.net', undefined], ['cdn.modrinth.com', undefined], ['edge.forgecdn.net', undefined], ['mediafilez.forgecdn.net', undefined]]);
+});
+
+test('byte-identical duplicate metadata is accepted, differing duplicates are not', () => {
+  // Better MC [FORGE] 1.16.5: Terraform 1.0.2 contains the same mods.toml twice.
+  const jar = forge('terraform', '1.0.2');
+  const toml = new AdmZip(jar).readFile('META-INF/mods.toml')!;
+  assert.deepEqual(readMods(duplicateEntry(jar, 'META-INF/mods.toml', toml), 'terraform.jar').map(m => m.id), ['terraform']);
+  assert.throws(() => readMods(duplicateEntry(jar, 'META-INF/mods.toml', toml.toString().replace('terraform', 'other')), 'terraform.jar'), /Duplicate entry/);
+});
+
+test('malformed Maven ranges are left to the loader', () => {
+  // DeceasedCraft: Distant Horizons declares "[1.20, 1.20.1,)".
+  assert.equal(matches('1.20.1', '[1.20, 1.20.1,)', 'maven'), undefined);
+  assert.equal(matches('1.20.1', '[1.20,1.20.1)', 'maven'), false);
+});
+
+test('without a known runtime, mods for a loader the pack does not use are ignored', async t => {
+  const stray = fabric('theimpossibleloader', '0.4.7', { fabric: '*' });
+  const mods = { 'a.jar': forge('a', '1'), 'b.jar': forge('b', '1'), 'stray.jar': stray };
+  assert.deepEqual(await ensureModDependencies(await pack(t, mods, ''), new Fixtures({})), { installed: [] });
+  // Mods for the pack's own loader are still checked, and so is a Fabric pack.
+  await assert.rejects(ensureModDependencies(await pack(t, { ...mods, 'c.jar': forge('c', '1', { lib: '[1,)' }) }, ''), new Fixtures({})), (err: any) => /Missing lib/.test(err.reason));
+  await assert.rejects(ensureModDependencies(await pack(t, { 'stray.jar': stray }, ''), new Fixtures({})), (err: any) => /Missing fabric/.test(err.reason));
+});
+
+test('without a known runtime, universal jars are read for the loader the pack uses', async t => {
+  const forgePack = { 'a.jar': forge('a', '1', { necronomicon: '[1.6.0,)' }), 'b.jar': forge('b', '1'), 'necronomicon.jar': universalNecronomicon() };
+  assert.deepEqual(await ensureModDependencies(await pack(t, forgePack, ''), new Fixtures({})), { installed: [] });
+  const fabricPack = { 'a.jar': fabric('a', '1', { necronomicon: '>=1.6.0' }), 'api.jar': fabric('fabric', '1'), 'necronomicon.jar': universalNecronomicon() };
+  assert.deepEqual(await ensureModDependencies(await pack(t, fabricPack, ''), new Fixtures({})), { installed: [] });
+});
+
+test('fabric_loader_dependencies.json overrides are applied like Fabric Loader does', async t => {
+  const vars = 'MINECRAFT_VERSION=1.21.1\nMODLOADER=Fabric\nMODLOADER_VERSION=0.16.9\n';
+  const run = async (overrides: unknown, breaks = {}) => {
+    const root = await pack(t, { 'armor.jar': fabric('armoroftheages', '1.4.3', { minecraft: '1.21' }, { breaks }), 'lib.jar': fabric('lib', '1.0.0') }, vars);
+    if (overrides) {
+      await fs.mkdir(path.join(root, 'config'));
+      await fs.writeFile(path.join(root, 'config/fabric_loader_dependencies.json'), typeof overrides === 'string' ? overrides : JSON.stringify({ version: 1, overrides: { armoroftheages: overrides } }));
+    }
+    return ensureModDependencies(root, new Fixtures({}));
+  };
+  const pinned = (err: any) => /armoroftheages requires minecraft/.test(err.reason);
+  await assert.rejects(run(undefined), pinned);
+  // Medieval MC [FABRIC] MMC3 ships exactly this removal.
+  assert.deepEqual(await run({ '-depends': { minecraft: 'IGNORED' } }), { installed: [] });
+  assert.deepEqual(await run({ depends: { minecraft: '1.21.x' } }), { installed: [] });
+  assert.deepEqual(await run({ depends: {}, '-breaks': { lib: '*' } }, { lib: '*' }), { installed: [] });
+  await assert.rejects(run({ '-depends': { minecraft: '' }, '+depends': { extra: '*' } }), (err: any) => /requires extra/.test(err.reason));
+  await assert.rejects(run({ '-depends': { other: '*' } }), pinned);
+  await assert.rejects(run('{ broken'), pinned);
+});
+
+test('Connector ignores a Fabric copy of a mod that Forge already loads', async t => {
+  // DeceasedCraft: the Forge mod lazyyyyy bundles a Fabric build of itself.
+  const outer = forge('lazyyyyy', '0.14.19', {}, {
+    'META-INF/jarjar/metadata.json': JSON.stringify({ jars: [{ path: 'META-INF/jars/x.jar' }] }),
+    'META-INF/jars/x.jar': fabric('lazyyyyy', '0.14.19', { 'fabric-language-kotlin': '*' }),
+  });
+  assert.deepEqual(await ensureModDependencies(await pack(t, { 'connector.jar': connector(), 'lazy.jar': outer }), new Fixtures({})), { installed: [] });
+});
+
+test('Forge ports satisfy Fabric mods under Connector without downloading the originals', async t => {
+  // DeceasedCraft: Resistance Balancer needs fabric-api; the pack has Forgified Fabric API.
+  const api = new AdmZip();
+  api.addFile('META-INF/mods.toml', Buffer.from('modLoader="javafml"\nloaderVersion="[47,)"\n[[mods]]\nmodId="fabric_api"\nversion="0.92.6+1.11.14+1.20.1"\nprovides=["fabric", "fabric-api"]\n'));
+  const user = fabric('user', '1', { 'fabric-api': '>=0.92.0', fabric: '*', 'cloth-config2': '>=99' });
+  const ports = { 'connector.jar': connector(), 'api.jar': api.toBuffer(), 'cloth.jar': forge('cloth_config', '11.1.136') };
+  const sources = new Fixtures({});
+  assert.deepEqual(await ensureModDependencies(await pack(t, { ...ports, 'user.jar': user }), sources), { installed: [] });
+  assert.deepEqual(sources.requested, []);
+  // A dependency nothing provides is still looked up.
+  const missing = new Fixtures({ lib: [fabric('lib', '1')] });
+  assert.deepEqual((await ensureModDependencies(await pack(t, { ...ports, 'user.jar': fabric('user', '1', { lib: '*' }) }), missing)).installed, ['lib-0.jar']);
+});
